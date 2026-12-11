@@ -30,20 +30,68 @@
         <div class="desk-columns">
           <section aria-label="经办原件">
             <h4>经办原件</h4>
-            <ContractSections :sections="current.packet.sections" show-scope />
+            <ContractSections :sections="current.packet.sections" show-scope show-internal-note />
           </section>
           <section aria-label="交付预览">
             <h4>交付预览</h4>
             <ContractSections v-if="visibleSections.length" :sections="visibleSections" />
             <p v-else>没有可交付正文。</p>
+            <details v-if="hiddenSections.length">
+              <summary>原件另 {{ hiddenSections.length }} 段仅供经办，见经办原件</summary>
+              <ul class="withheld-list">
+                <li v-for="section in hiddenSections" :key="section.id">
+                  {{ section.id }} · {{ section.scope }}<span v-if="!section.approved"> · 未核准</span>
+                </li>
+              </ul>
+            </details>
           </section>
         </div>
         <template v-if="current.state === '待审阅'">
-          <button class="btn primary" type="button" @click="issueCurrent">签发给交付对象</button>
+          <button class="btn primary" type="button" :disabled="!visibleSections.length" @click="issueCurrent">签发给交付对象</button>
           <label class="desk-field">退回原因 <input v-model="reason" maxlength="1000" /></label>
           <button class="btn" type="button" @click="returnCurrent">退回材料</button>
         </template>
         <p v-else-if="current.reason">退回原因 {{ current.reason }}</p>
+
+        <section class="carry-panel" aria-labelledby="carry-title">
+          <h4 id="carry-title">继续办理</h4>
+          <p class="carry-hint">
+            从原审阅记录办出后续材料：原记录保持不动，随时可回查完整经办说明。
+            只把需要的段落带进新材料，可在这里调整阅览范围和核准标记。
+          </p>
+          <p v-if="relatedReviews.source">
+            本材料续自
+            <button class="link" type="button" @click="reviewKey = relatedReviews.source || ''">{{ relatedReviews.source }}</button>
+          </p>
+          <ul v-if="relatedReviews.next.length" class="reply-list">
+            <li v-for="key in relatedReviews.next" :key="key">
+              已办出
+              <button class="link" type="button" @click="reviewKey = key">{{ key }}</button>
+            </li>
+          </ul>
+          <table class="carry-table">
+            <thead>
+              <tr><th>带入</th><th>段落</th><th>正文</th><th>阅览范围</th><th>核准</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="section in current.packet.sections" :key="section.id">
+                <td><input v-model="carry[section.id].checked" type="checkbox" :aria-label="`带入 ${section.id}`" /></td>
+                <td>
+                  {{ section.id }}<small v-if="section.kind !== '正文'"> · {{ section.kind }}</small>
+                </td>
+                <td><input v-model="carry[section.id].text" maxlength="2000" :aria-label="`${section.id} 正文`" /></td>
+                <td>
+                  <select v-model="carry[section.id].scope" :disabled="section.kind === '联系'" :aria-label="`${section.id} 阅览范围`">
+                    <option v-for="scope in scopeOptions" :key="scope" :value="scope">{{ scope }}</option>
+                  </select>
+                </td>
+                <td><input v-model="carry[section.id].approved" type="checkbox" :aria-label="`${section.id} 已核准`" /></td>
+              </tr>
+            </tbody>
+          </table>
+          <label class="desk-field">后续材料版本 <input v-model="continueVersion" maxlength="48" /></label>
+          <button class="btn primary" type="button" @click="continueCurrent">办出后续材料</button>
+        </section>
       </template>
     </section>
 
@@ -72,6 +120,47 @@
         </div>
       </article>
     </section>
+    <section class="desk-panel" aria-labelledby="appointment-title">
+      <h3 id="appointment-title">到货预约与进场</h3>
+      <p v-if="!docket.appointments.length">收货人在查验页凭实际收到的时段件确认预约后，这里会出现记录。</p>
+      <article v-for="item in docket.appointments" :key="item.id" class="appointment" :aria-label="`预约 ${item.id}`">
+        <p>
+          {{ item.id }} · {{ item.documentId }} · {{ item.day }} · 时段 {{ item.slot }} · 卸货点 {{ item.location }}
+        </p>
+        <p>
+          状态 {{ item.state }}
+          <span v-if="item.delayConfirmedAt"> · 交接台已确认迟到</span>
+          <span v-if="item.handoverBy"> · 已由 {{ item.handoverBy }} 转交</span>
+          <span v-if="item.enteredAt"> · {{ item.enteredBy }} 已进场</span>
+        </p>
+        <p v-if="item.pendingLocation">待办新地点 {{ item.pendingLocation }}<span v-if="item.locationCopy"> · 补件 {{ item.locationCopy }}</span></p>
+        <div v-if="!item.enteredAt" class="desk-actions">
+          <button class="btn" type="button" @click="markDelay(item.id)">登记交接台确认迟到</button>
+          <label>补件
+            <select v-model="supplement[item.id]">
+              <option value="">选择补件签发件</option>
+              <option v-for="copy in docket.deliveries" :key="copy.copy.reference" :value="copy.copy.reference">
+                {{ copy.copy.reference }}
+              </option>
+            </select>
+          </label>
+          <button class="btn" type="button" @click="addSupplement(item.id)">登记改点补件</button>
+          <button class="btn" type="button" :disabled="!item.locationCopy" @click="relocate(item.id)">收货人确认换点</button>
+          <label>值班员 <input v-model="dutyOfficer" maxlength="60" /></label>
+          <button class="btn" type="button" :disabled="!item.locationCopy" @click="handover(item.id)">入口值班员转交</button>
+          <label>新点主管 <input v-model="supervisor" maxlength="60" /></label>
+          <button class="btn" type="button" :disabled="!item.handoverBy" @click="issueHandover(item.id)">主管办理进场凭据</button>
+          <label>司机 <input v-model="driver" maxlength="60" /></label>
+          <button class="btn primary" type="button" :disabled="!canEnter(item)" @click="enter(item.id)">司机凭据进场</button>
+        </div>
+        <p v-if="item.credential">
+          进场凭据 {{ item.credential.id }} · {{ item.credential.route }} · {{ item.credential.location }}
+          · 开具 {{ item.credential.issuedBy }}
+          <span v-if="item.credential.usedAt"> · 已用于进场</span>
+        </p>
+      </article>
+    </section>
+
     <section class="desk-panel" aria-labelledby="dispatch-title">
       <h3 id="dispatch-title">交接批次</h3>
       <form v-if="docket.deliveries.length" @submit.prevent="createDispatch">
@@ -111,18 +200,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { listRows } from '@/data/local-store'
 import ContractSections from '@/components/ContractSections.vue'
 import {
-  acknowledge, archiveCopy, counterpartySections, createRevisedPacket, downloadCopy, downloadDispatch, issue, loadDocket,
-  packetKey, readPacket, recordReceipt, register, registerDispatch, returnForChange, samplePacket, saveReturnedEdit, updateDocket,
-  verifyReceipt, verifyReturnedEdit,
+  acknowledge, appointmentFor, appointmentTrace, archiveCopy, confirmAppointment, confirmDelay, confirmRelocation,
+  continueReview, createRevisedPacket, deliverableSections, downloadCopy, downloadDispatch, handOverAtGate,
+  issueHandoverCredential, issue, loadDocket, packetKey, readPacket, recordEntry, recordReceipt, register,
+  registerDispatch, registerLocationSupplement, returnForChange, samplePacket, saveReturnedEdit, updateDocket,
+  verifyReceipt, verifyReturnedEdit, withheldSections,
 } from '@/domain/material-circulation'
-import type { Docket, ReturnedEdit } from '@/domain/material-circulation'
+import type { Appointment, Copy, Docket, ReturnedEdit, Scope } from '@/domain/material-circulation'
 
-const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [] })
+const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [], appointments: [] })
+const scopeOptions = ['对方可阅', '仅供经办'] as const
 const route = useRoute()
 const input = ref('')
 const message = ref('')
@@ -132,10 +224,51 @@ const deliveryKey = ref('')
 const dispatchId = ref('')
 const dispatchReferences = ref<string[]>([])
 const current = computed(() => docket.value.reviews.find(review => packetKey(review.packet) === reviewKey.value))
-const visibleSections = computed(() => current.value ? counterpartySections(current.value.packet) : [])
+const visibleSections = computed(() => current.value ? deliverableSections(current.value.packet) : [])
+const hiddenSections = computed(() => current.value ? withheldSections(current.value.packet) : [])
 const delivery = computed(() => docket.value.deliveries.find(item => item.copy.reference === deliveryKey.value))
 
 const replies = computed(() => docket.value.replies.filter(item => item.edit.reference === deliveryKey.value))
+
+// 继续办理：默认选中原记录里已核准且对方可阅的段落。
+const carry = ref<Record<string, { checked: boolean; scope: Scope; approved: boolean; text: string }>>({})
+const continueVersion = ref('')
+
+const relatedReviews = computed(() => {
+  if (!current.value) return { source: null as string | null, next: [] as string[] }
+  return {
+    source: current.value.continuedFrom ?? null,
+    next: current.value.continuedTo ?? [],
+  }
+})
+
+function resetCarry() {
+  const review = current.value
+  if (!review) {
+    carry.value = {}
+    continueVersion.value = ''
+    return
+  }
+  carry.value = Object.fromEntries(review.packet.sections.map(section => [section.id, {
+    checked: section.scope === '对方可阅' && section.approved,
+    scope: section.scope,
+    approved: section.approved,
+    text: section.text,
+  }]))
+  continueVersion.value = nextVersion(review.packet.revision)
+}
+
+function nextVersion(revision: string) {
+  const matched = /^(.*?)(\d+)$/.exec(revision)
+  return matched ? `${matched[1]}${Number(matched[2]) + 1}` : `${revision}-2`
+}
+
+// 记录被外部刷新或段落增删时，同步继续办理的勾选状态，避免表单指向已不存在的段落。
+watch(
+  () => [reviewKey.value, current.value?.packet.sections.map(section => section.id).join(',') ?? ''].join('|'),
+  resetCarry,
+  { immediate: true },
+)
 
 function refresh() {
   try {
@@ -162,6 +295,8 @@ function prepareSource() {
       text: String(row['条款正文'] ?? ''),
       format: '正文',
       scope: '仅供经办',
+      kind: '正文',
+      approved: true,
     })),
   }, null, 2)
   message.value = '已载入核准条款。请确认版本、交付对象及每段的阅览范围。'
@@ -216,6 +351,19 @@ function receive() {
 function issueCurrent() {
   if (change(data => issue(data, reviewKey.value, new Date().toISOString()), '交付件已签发。')) {
     deliveryKey.value = reviewKey.value
+  }
+}
+
+function continueCurrent() {
+  const choices = Object.entries(carry.value)
+    .filter(([, item]) => item.checked)
+    .map(([id, item]) => ({ id, scope: item.scope, approved: item.approved, text: item.text }))
+  let next = ''
+  if (change(data => {
+    next = continueReview(data, reviewKey.value, continueVersion.value, choices)
+  }, '后续材料已登记，等待审阅。')) {
+    reviewKey.value = next
+    reason.value = ''
   }
 }
 
@@ -289,6 +437,60 @@ function markReceived() {
 function markArchived() {
   change(data => archiveCopy(data, deliveryKey.value, new Date().toISOString()), '交付件已归档。')
 }
+
+// ── 到货预约与进场 ──
+const supplement = ref<Record<string, string>>({})
+const dutyOfficer = ref('')
+const supervisor = ref('')
+const driver = ref('')
+
+function supplementCopy(reference: string): Copy | undefined {
+  return docket.value.deliveries.find(item => item.copy.reference === reference)?.copy
+}
+
+function markDelay(id: string) {
+  change(data => confirmDelay(data, id, new Date().toISOString()), '交接台已确认迟到。')
+}
+
+function addSupplement(id: string) {
+  const copy = supplementCopy(supplement.value[id] ?? '')
+  if (!copy) {
+    message.value = '请先选择补件签发件。'
+    return
+  }
+  change(data => registerLocationSupplement(data, id, copy), '改点补件已登记。')
+}
+
+function relocate(id: string) {
+  change(data => { confirmRelocation(data, id, new Date().toISOString()) }, '收货人已确认换点，新地点可办理进场凭据。')
+}
+
+function handover(id: string) {
+  change(data => handOverAtGate(data, id, new Date().toISOString(), dutyOfficer.value), '入口值班员已接下这一笔到场并转交。')
+}
+
+function issueHandover(id: string) {
+  change(data => { issueHandoverCredential(data, id, new Date().toISOString(), supervisor.value) }, '主管已办理进场凭据。')
+}
+
+function enter(id: string) {
+  const appointment = docket.value.appointments.find(item => item.id === id)
+  if (!appointment) return
+  change(
+    data => recordEntry(data, id, appointment.credential?.id ?? '', new Date().toISOString(), driver.value),
+    '司机已凭实际凭据进场。',
+  )
+}
+
+/** 首次预约可以凭真实时段件回执进场；改点后必须已有实际凭据。 */
+function canEnter(appointment: Appointment) {
+  if (appointment.enteredAt) return false
+  if (appointment.credential) return true
+  if (appointment.locationCopy || appointment.pendingLocation) return false
+  return docket.value.deliveries.some(item =>
+    item.copy.reference === appointment.reference && !!item.receipt,
+  )
+}
 </script>
 
 <style scoped>
@@ -303,4 +505,13 @@ function markArchived() {
 .desk-columns h4 { margin: 0; }
 .desk-feedback { padding: .7rem; background: #eef4fc; }
 .reply-list { padding-inline-start: 1.5rem; }
+.withheld-list { margin: .5rem 0 0; padding-inline-start: 1.5rem; color: #92400e; }
+.carry-panel { margin-top: 1rem; padding: .8rem; border: 1px dashed #aab5c3; border-radius: .4rem; background: #fbfcfd; }
+.carry-panel h4 { margin: 0; }
+.carry-hint { color: #50665e; font-size: .9rem; }
+.carry-table { width: 100%; border-collapse: collapse; margin-block: .6rem; }
+.carry-table th, .carry-table td { border: 1px solid #d7dee8; padding: .35rem .45rem; text-align: left; font-size: .9rem; vertical-align: middle; }
+.carry-table input[type="text"], .carry-table input:not([type]), .carry-table td input { width: 100%; font: inherit; padding: .3rem; }
+.appointment { padding: .6rem 0; border-top: 1px solid #e5eaf0; }
+.appointment:first-of-type { border-top: none; }
 </style>

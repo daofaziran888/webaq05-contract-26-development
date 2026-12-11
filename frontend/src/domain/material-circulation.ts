@@ -1,18 +1,34 @@
 export const formats = ['正文', '强调', '重点', '删除线'] as const
 export const scopes = ['对方可阅', '仅供经办'] as const
+export const sectionKinds = ['正文', '时段', '地点', '联系'] as const
 const storageKey = 'contract-review-desk:circulation:v1'
 const maxIntakeSize = 256 * 1024
 
 export type Format = (typeof formats)[number]
 export type Scope = (typeof scopes)[number]
-export type Section = { id: string; text: string; format: Format; scope: Scope }
+export type SectionKind = (typeof sectionKinds)[number]
+export type Section = {
+  id: string
+  text: string
+  format: Format
+  scope: Scope
+  kind: SectionKind
+  approved: boolean
+  internalNote?: string
+}
 export type Packet = {
   documentId: string
   revision: string
   counterparty: string
   sections: Section[]
 }
-export type Review = { packet: Packet; state: '待审阅' | '已签发' | '已退回'; reason: string }
+export type Review = {
+  packet: Packet
+  state: '待审阅' | '已签发' | '已退回'
+  reason: string
+  continuedFrom?: string
+  continuedTo?: string[]
+}
 export type Copy = {
   reference: string
   documentId: string
@@ -20,6 +36,8 @@ export type Copy = {
   counterparty: string
   sections: Section[]
   issuedAt: string
+  /** 交接台上只用于预览的件不能用于确认到货。 */
+  preview?: boolean
 }
 export type Receipt = { reference: string; copyDigest: string; acknowledgedAt: string }
 export type Delivery = { copy: Copy; acknowledgedAt: string | null; archivedAt: string | null; receipt?: Receipt }
@@ -31,13 +49,48 @@ export type Dispatch = {
   references: string[]
   createdAt: string
 }
-export type Docket = { reviews: Review[]; deliveries: Delivery[]; replies: ReplyRecord[]; dispatches: Dispatch[] }
+export type EntryCredential = {
+  id: string
+  appointmentId: string
+  reference: string
+  location: string
+  route: '原预约' | '换点' | '转交'
+  issuedBy: string
+  issuedAt: string
+  usedAt: string | null
+}
+export type Appointment = {
+  id: string
+  documentId: string
+  day: string
+  reference: string
+  slot: string
+  location: string
+  confirmedAt: string
+  state: '已确认' | '已换点' | '已转交'
+  acceptedBy: string
+  pendingLocation: string
+  locationCopy: string | null
+  credential: EntryCredential | null
+  handoverBy: string | null
+  handoverAt: string | null
+  delayConfirmedAt: string | null
+  enteredAt: string | null
+  enteredBy: string | null
+}
+export type Docket = {
+  reviews: Review[]
+  deliveries: Delivery[]
+  replies: ReplyRecord[]
+  dispatches: Dispatch[]
+  appointments: Appointment[]
+}
 
 export const samplePacket: Packet = {
   documentId: 'HT-041', revision: 'R1', counterparty: '北岭设备合作方',
   sections: [
-    { id: 'delivery', text: '验收件周五 16 时交接', format: '重点', scope: '对方可阅' },
-    { id: 'legal-note', text: '经办律师另行确认备用验收人', format: '强调', scope: '仅供经办' },
+    { id: 'delivery', text: '验收件周五 16 时交接', format: '重点', scope: '对方可阅', kind: '时段', approved: true },
+    { id: 'legal-note', text: '经办律师另行确认备用验收人', format: '强调', scope: '仅供经办', kind: '正文', approved: true },
   ],
 }
 
@@ -86,8 +139,15 @@ function parsePacket(raw: Record<string, unknown>): Packet {
     known.add(id)
     const format = formats.find(candidate => candidate === item.format)
     const scope = scopes.find(candidate => candidate === item.scope)
-    if (!format || !scope) throw new Error(`段落 ${id} 的格式或阅览范围无效`)
-    return { id, format, scope, text: text(item.text, '段落正文', 2000) }
+    const kind = item.kind === undefined ? '正文' : sectionKinds.find(candidate => candidate === item.kind)
+    if (!format || !scope || !kind) throw new Error(`段落 ${id} 的格式或阅览范围无效`)
+    const approved = item.approved === undefined ? true : item.approved
+    if (typeof approved !== 'boolean') throw new Error(`段落 ${id} 的核准标记无效`)
+    const internalNote = item.internalNote === undefined || item.internalNote === ''
+      ? ''
+      : text(item.internalNote, '经办说明', 2000)
+    if (kind === '联系' && scope !== '仅供经办') throw new Error(`段落 ${id} 的值班联系资料只能供经办查阅`)
+    return { id, format, scope, kind, approved, text: text(item.text, '段落正文', 2000), internalNote }
   })
   return {
     documentId: editionId(raw.documentId, '合同编号'),
@@ -101,15 +161,53 @@ export function packetKey(packet: Packet): string {
   return `${packet.documentId}/${packet.revision}`
 }
 
-export function counterpartySections(packet: Packet): Section[] {
-  return packet.sections.filter(section => section.scope === '对方可阅')
+export function deliverableSections(packet: Packet): Section[] {
+  return packet.sections.filter(section =>
+    section.scope === '对方可阅' && section.approved && section.kind !== '联系',
+  )
+}
+
+export function withheldSections(packet: Packet): Section[] {
+  return packet.sections.filter(section => !deliverableSections(packet).includes(section))
+}
+
+/** 交付件只保留公开正文，经办说明与值班联系资料不随交付件流出。 */
+export function publicSection(section: Section): Section {
+  const { internalNote: _internalNote, ...rest } = section
+  return { ...rest, scope: '对方可阅', approved: true }
 }
 
 export function loadDocket(storage: Storage): Docket {
   const saved = storage.getItem(storageKey)
-  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [] }
+  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [], appointments: [] }
   const docket = JSON.parse(saved) as Docket
-  return { ...docket, replies: docket.replies ?? [], dispatches: docket.dispatches ?? [] }
+  return {
+    ...docket,
+    reviews: (docket.reviews ?? []).map(review => ({
+      ...review,
+      packet: { ...review.packet, sections: review.packet.sections.map(normalizeSection) },
+    })),
+    deliveries: (docket.deliveries ?? []).map(delivery => ({
+      ...delivery,
+      copy: { ...delivery.copy, sections: delivery.copy.sections.map(normalizeSection) },
+    })),
+    replies: docket.replies ?? [],
+    dispatches: docket.dispatches ?? [],
+    appointments: docket.appointments ?? [],
+  }
+}
+
+/** 兼容旧记录：早期材料没有分段类别和核准标记。 */
+function normalizeSection(section: Section): Section {
+  const kind = sectionKinds.find(candidate => candidate === section.kind) ?? '正文'
+  const scope = scopes.find(candidate => candidate === section.scope) ?? '仅供经办'
+  return {
+    ...section,
+    kind,
+    scope: kind === '联系' ? '仅供经办' : scope,
+    approved: section.approved !== false,
+    internalNote: section.internalNote ?? '',
+  }
 }
 
 export function updateDocket(storage: Storage, change: (current: Docket) => void): Docket {
@@ -126,11 +224,68 @@ export function register(docket: Docket, packet: Packet) {
   docket.reviews.push({ packet, state: '待审阅', reason: '' })
 }
 
+/**
+ * 从原审阅记录办出后续材料。原记录保持不动，随时可回查完整经办说明；
+ * 后续材料只带走本次选定的段落，默认沿用原版本号加序，可另行指定。
+ */
+export function continueReview(
+  docket: Docket,
+  key: string,
+  version: string,
+  choices: Array<string | { id: string; scope?: Scope; approved?: boolean; text?: string }>,
+): string {
+  const source = docket.reviews.find(item => packetKey(item.packet) === key)
+  if (!source) throw new Error('请先打开原审阅记录')
+  const picked = choices.map(choice => typeof choice === 'string' ? { id: choice } : choice)
+  const wanted = new Set(picked.map(choice => choice.id))
+  if (!wanted.size) throw new Error('请至少选择一段继续办理的内容')
+  const sourceSections = source.packet.sections.filter(section => wanted.has(section.id))
+  if (sourceSections.length !== wanted.size) throw new Error('所选段落不在原审阅记录里')
+  const sections = sourceSections.map(section => {
+    const choice = picked.find(item => item.id === section.id)!
+    const scope = choice.scope ?? section.scope
+    const approved = choice.approved ?? section.approved
+    if (scope === '对方可阅' && !approved) throw new Error(`段落 ${section.id} 尚未核准，不能设为对方可阅`)
+    if (section.kind === '联系' && scope !== '仅供经办') throw new Error(`段落 ${section.id} 的值班联系资料只能供经办查阅`)
+    return {
+      ...section,
+      scope,
+      approved,
+      text: choice.text === undefined ? section.text : text(choice.text, '段落正文', 2000),
+    }
+  })
+  if (!sections.some(section => section.scope === '对方可阅' && section.approved)) {
+    throw new Error('所选内容没有已核准且对方可阅的段落，无法形成交付材料')
+  }
+  const packet: Packet = {
+    documentId: source.packet.documentId,
+    revision: editionId(version, '后续材料版本'),
+    counterparty: source.packet.counterparty,
+    sections,
+  }
+  register(docket, packet)
+  const next = packetKey(packet)
+  source.continuedTo = [...(source.continuedTo ?? []), next]
+  const created = docket.reviews.find(item => packetKey(item.packet) === next)
+  if (created) created.continuedFrom = key
+  return next
+}
+
+function checkDeliverable(packet: Packet, sections: Section[]) {
+  if (!sections.length) throw new Error('材料没有可交付正文，无法签发')
+  if (sections.some(section => section.scope !== '对方可阅' || !section.approved || section.kind === '联系')) {
+    throw new Error('交付件里只能包含已核准且对方可阅的正文')
+  }
+  if (packet.sections.some(section => section.scope === '对方可阅' && !section.approved)) {
+    throw new Error('还有未核准的段落标为对方可阅，请先核准或改为仅供经办')
+  }
+}
+
 export function issue(docket: Docket, key: string, date: string) {
   const review = pendingReview(docket, key)
   const { documentId, revision, counterparty } = review.packet
-  const sections = counterpartySections(review.packet)
-  if (!sections.length) throw new Error('材料没有可交付正文，无法签发')
+  const sections = deliverableSections(review.packet).map(publicSection)
+  checkDeliverable(review.packet, sections)
   const copy = { reference: key, documentId, revision, counterparty, sections, issuedAt: date }
   docket.deliveries.push({ copy, acknowledgedAt: null, archivedAt: null })
   review.state = '已签发'
@@ -178,10 +333,12 @@ export function readCopy(input: string): Copy {
   const raw = parseDocument(input, '交付件')
   const { documentId, revision, counterparty, sections } = parsePacket(raw)
   const reference = `${documentId}/${revision}`
-  if (raw.reference !== reference || sections.some(section => section.scope !== '对方可阅')) {
+  if (raw.reference !== reference ||
+      sections.some(section => section.scope !== '对方可阅' || section.kind === '联系' ||
+        !section.approved || section.internalNote)) {
     throw new Error('该文件无法作为交付件查阅')
   }
-  return { reference, documentId, revision, counterparty, sections, issuedAt: timestamp(raw.issuedAt) }
+  return { reference, documentId, revision, counterparty, sections: sections.map(publicSection), issuedAt: timestamp(raw.issuedAt) }
 }
 
 export async function makeReceipt(copy: Copy): Promise<Receipt> {
@@ -306,3 +463,223 @@ export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile
 export function downloadCopy(copy: Copy) {
   downloadJson(copy, `${copy.documentId}-${copy.revision}.json`)
 }
+
+// ── 到货预约与进场 ────────────────────────────────────────
+
+function sectionWithKind(copy: Copy, kind: SectionKind): Section | undefined {
+  return copy.sections.find(section => section.kind === kind && section.scope === '对方可阅' && section.approved)
+}
+
+function requireRealCopy(copy: Copy) {
+  if (copy.preview) throw new Error('交接台预览件不能用于确认到货，请使用实际收到的交付件')
+}
+
+export function appointmentFor(docket: Docket, documentId: string, day: string): Appointment | undefined {
+  return docket.appointments.find(item => item.documentId === documentId && item.day === day)
+}
+
+/**
+ * 收货人凭实际收到的时段件确认预约。每份合同当天只占一个时段；
+ * 首次确认只认已核准的时段正文，不接受仅显示的新地点。
+ * copies 可含时段件与地点补件，合发时一次确认两项。
+ */
+export function confirmAppointment(docket: Docket, copy: Copy | Copy[], day: string, date: string): Appointment {
+  const copies = Array.isArray(copy) ? copy : [copy]
+  if (!copies.length) throw new Error('请先打开实际收到的交付件')
+  copies.forEach(requireRealCopy)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error('请填写到货日期')
+  if (copies.some(item => item.documentId !== copies[0].documentId)) throw new Error('合发的交付件不是同一份合同')
+  const slotCopy = copies.find(item => sectionWithKind(item, '时段'))
+  if (!slotCopy) throw new Error('这份交付件没有已核准的到货时段，不能确认预约')
+  const slot = sectionWithKind(slotCopy, '时段')!
+  for (const item of copies) {
+    const known = docket.deliveries.find(entry => entry.copy.reference === item.reference)
+    if (known) {
+      const sameBody = JSON.stringify(known.copy.sections.map(publicSection)) ===
+        JSON.stringify(item.sections.map(publicSection))
+      if (!sameBody) throw new Error('交付件与经办台账不一致，请核对实际收到的正文')
+    }
+  }
+  const existing = appointmentFor(docket, copies[0].documentId, day)
+  if (existing) {
+    if (existing.slot !== slot.text) throw new Error(`这份合同当天已占用时段「${existing.slot}」，不能改占其他时段`)
+    return existing
+  }
+  // 合发时以最后一份带地点的实际文件为准，后交的核准地点覆盖先前地点。
+  const locationCopies = copies.filter(item => sectionWithKind(item, '地点'))
+  const locationCopy = locationCopies[locationCopies.length - 1]
+  const location = locationCopy ? sectionWithKind(locationCopy, '地点') : undefined
+  const appointment: Appointment = {
+    id: `${copies[0].documentId}-${day}`,
+    documentId: copies[0].documentId,
+    day,
+    reference: slotCopy.reference,
+    slot: slot.text,
+    location: location?.text ?? '原卸货点',
+    confirmedAt: date,
+    state: '已确认',
+    acceptedBy: copies[0].counterparty,
+    pendingLocation: '',
+    locationCopy: null,
+    credential: null,
+    handoverBy: null,
+    handoverAt: null,
+    delayConfirmedAt: null,
+    enteredAt: null,
+    enteredBy: null,
+  }
+  docket.appointments.push(appointment)
+  return appointment
+}
+
+/** 交接台确认迟到，司机仍在入口等待。 */
+export function confirmDelay(docket: Docket, appointmentId: string, date: string) {
+  const appointment = findAppointment(docket, appointmentId)
+  if (appointment.enteredAt) throw new Error('该预约已经进场')
+  appointment.delayConfirmedAt = date
+}
+
+/**
+ * 登记获准改用另一卸货点的补件。补件本身只是一份地点材料，
+ * 不产生进场凭据，必须再经收货人确认换点或入口值班员转交。
+ */
+export function registerLocationSupplement(docket: Docket, appointmentId: string, copy: Copy) {
+  requireRealCopy(copy)
+  const appointment = findAppointment(docket, appointmentId)
+  if (appointment.enteredAt) throw new Error('该预约已经进场')
+  const location = sectionWithKind(copy, '地点')
+  if (!location) throw new Error('补件里没有已核准的地点正文')
+  if (copy.documentId !== appointment.documentId) throw new Error('补件与预约不是同一份合同')
+  appointment.locationCopy = copy.reference
+  appointment.pendingLocation = location.text
+}
+
+function findAppointment(docket: Docket, id: string): Appointment {
+  const appointment = docket.appointments.find(item => item.id === id)
+  if (!appointment) throw new Error('请先选中到货预约')
+  return appointment
+}
+
+/** 收货人确认换点：新卸货点沿原预约交出新的实际进场凭据。 */
+export function confirmRelocation(docket: Docket, appointmentId: string, date: string): EntryCredential {
+  const appointment = findAppointment(docket, appointmentId)
+  if (appointment.enteredAt) throw new Error('该预约已经进场')
+  if (!appointment.locationCopy) throw new Error('请先登记获准改点的实际补件')
+  if (!appointment.pendingLocation) throw new Error('补件里没有可用的新地点')
+  const credential: EntryCredential = {
+    id: `${appointment.id}-换点-${docket.appointments.length + 1}`,
+    appointmentId: appointment.id,
+    reference: appointment.locationCopy,
+    location: appointment.pendingLocation,
+    route: '换点',
+    issuedBy: `收货人 ${appointment.acceptedBy}`,
+    issuedAt: date,
+    usedAt: null,
+  }
+  appointment.location = appointment.pendingLocation
+  appointment.state = '已换点'
+  appointment.credential = credential
+  return credential
+}
+
+/** 原入口值班员当班接下这一笔到场，把司机连同原预约转交新卸货点主管。 */
+export function handOverAtGate(docket: Docket, appointmentId: string, date: string, dutyOfficer: string) {
+  const appointment = findAppointment(docket, appointmentId)
+  if (appointment.enteredAt) throw new Error('该预约已经进场')
+  if (!appointment.pendingLocation) throw new Error('请先登记获准改点的实际补件')
+  if (appointment.handoverBy) throw new Error('这笔预约已经转交')
+  appointment.handoverBy = text(dutyOfficer, '值班员', 60)
+  appointment.handoverAt = date
+  appointment.state = '已转交'
+}
+
+/** 新卸货点主管在已实际接手预约后办理进场凭据。 */
+export function issueHandoverCredential(
+  docket: Docket,
+  appointmentId: string,
+  date: string,
+  supervisor: string,
+): EntryCredential {
+  const appointment = findAppointment(docket, appointmentId)
+  if (!appointment.handoverBy || !appointment.handoverAt) throw new Error('原预约还没有实际转交，不能办理进场')
+  if (appointment.credential?.route === '转交') return appointment.credential
+  if (!appointment.pendingLocation) throw new Error('补件里没有可用的新地点')
+  const credential: EntryCredential = {
+    id: `${appointment.id}-转交-${docket.appointments.length + 1}`,
+    appointmentId: appointment.id,
+    reference: appointment.reference,
+    location: appointment.pendingLocation,
+    route: '转交',
+    issuedBy: text(supervisor, '值班主管', 60),
+    issuedAt: date,
+    usedAt: null,
+  }
+  appointment.location = appointment.pendingLocation
+  appointment.credential = credential
+  return credential
+}
+
+/**
+ * 司机在关窗前凭实际依据进场。首次预约凭真实时段件确认后的回执；
+ * 换点路线验新地点凭据，转交路线验实际已接手的预约。
+ * 只有地点文字或另占的时段都不算凭据。
+ */
+export function recordEntry(
+  docket: Docket,
+  appointmentId: string,
+  credentialId: string,
+  date: string,
+  driver: string,
+) {
+  const appointment = findAppointment(docket, appointmentId)
+  if (appointment.enteredAt) throw new Error('这笔预约已经进场')
+  if (!appointment.credential) {
+    if (appointment.locationCopy || appointment.pendingLocation) throw new Error('改点补件还没有办出实际进场凭据')
+    const delivery = docket.deliveries.find(item => item.copy.reference === appointment.reference)
+    if (!delivery?.receipt) throw new Error('首次预约还需要真实的时段件回执才能进场')
+    appointment.enteredAt = date
+    appointment.enteredBy = text(driver, '司机', 60)
+    return
+  }
+  const credential = appointment.credential
+  if (!credentialId || credential.id !== credentialId) throw new Error('没有可用的实际进场凭据')
+  if (credential.usedAt) throw new Error('这份凭据已经用于进场')
+  if (credential.route === '换点' && credential.reference !== appointment.locationCopy) {
+    throw new Error('凭据对应的补件与实际登记不符，不能进场')
+  }
+  if (credential.route === '转交' && credential.reference !== appointment.reference) {
+    throw new Error('转交凭据没有对上原预约，不能进场')
+  }
+  if (!appointment.locationCopy) throw new Error('换点缺少实际补件，不能进场')
+  if (credential.route === '转交' && (!appointment.handoverBy || !appointment.handoverAt)) {
+    throw new Error('原预约没有实际转交，不能凭转交进场')
+  }
+  if (credential.location !== appointment.location) throw new Error('凭据地点与实际卸货点不一致')
+  credential.usedAt = date
+  appointment.enteredAt = date
+  appointment.enteredBy = text(driver, '司机', 60)
+}
+
+export function entryCredentialFor(docket: Docket, appointmentId: string): EntryCredential | null {
+  return findAppointment(docket, appointmentId).credential
+}
+
+/** 交班后从原确认回查实际进场凭据或谁已接走预约。 */
+export function appointmentTrace(docket: Docket, appointmentId: string) {
+  const appointment = findAppointment(docket, appointmentId)
+  return {
+    id: appointment.id,
+    reference: appointment.reference,
+    slot: appointment.slot,
+    location: appointment.location,
+    state: appointment.state,
+    confirmedAt: appointment.confirmedAt,
+    delayConfirmedAt: appointment.delayConfirmedAt,
+    handoverBy: appointment.handoverBy,
+    handoverAt: appointment.handoverAt,
+    credential: appointment.credential,
+    enteredAt: appointment.enteredAt,
+    enteredBy: appointment.enteredBy,
+  }
+}
+
